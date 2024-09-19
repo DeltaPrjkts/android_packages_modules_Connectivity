@@ -28,6 +28,10 @@ static const int DROP = 0;
 static const int PASS = 1;
 static const int DROP_UNLESS_DNS = 2;  // internal to our program
 
+// Used for setsockopt/lockdown_vpn_multicast.
+static const int SETSOCKOPT_EPERM = 0;
+static const int SETSOCKOPT_ALLOWED = 1;
+
 // offsetof(struct iphdr, ihl) -- but that's a bitfield
 #define IPPROTO_IHL_OFF 0
 
@@ -82,7 +86,7 @@ DEFINE_BPF_MAP_RO_NETD(configuration_map, ARRAY, uint32_t, uint32_t, CONFIGURATI
 DEFINE_BPF_MAP_NO_NETD(blocked_ports_map, MMAPABLE_ARRAY, int, uint64_t,
                        1024 /* 64K ports -> 1024 u64s */)
 DEFINE_BPF_MAP_RW_NETD(cookie_tag_map, HASH, uint64_t, UidTagValue, 10000)
-DEFINE_BPF_MAP_NO_NETD(uid_counterset_map, HASH, uint32_t, uint8_t, 20000)
+DEFINE_BPF_MAP_NO_NETD(uid_counterset_map, HASH, uint32_t, uint8_t, 4000)
 DEFINE_BPF_MAP_NO_NETD(app_uid_stats_map, HASH, uint32_t, StatsValue, 10000)
 DEFINE_BPF_MAP_RO_NETD(stats_map_A, HASH, StatsKey, StatsValue, STATS_MAP_SIZE)
 DEFINE_BPF_MAP_RO_NETD(stats_map_B, HASH, StatsKey, StatsValue, STATS_MAP_SIZE)
@@ -784,19 +788,21 @@ function bool ingress_should_discard(const SkbIpPacketData* const packet,
     return true;  // disallowed interface
 }
 
-function int bpf_owner_firewall_match(uint32_t uid) {
-    if (is_system_uid(uid)) return PASS;
-
-    const BpfConfig enabledRules = getConfig(UID_RULES_CONFIGURATION_KEY);
-    const UidOwnerValue* uidEntry = bpf_uid_owner_map_lookup_elem(&uid);
-    const uint32_t uidRules = uidEntry ? uidEntry->rule : 0;
-
-    if (enabledRules & (FIREWALL_DROP_IF_SET | FIREWALL_DROP_IF_UNSET)
-            & (uidRules ^ FIREWALL_DROP_IF_UNSET)) {
-        return DROP;
+static __always_inline inline bool is_multicast(struct __sk_buff* skb,
+                                                const struct kver_uint kver) {
+    uint8_t addr_first_octet;
+    if (skb->protocol == htons(ETH_P_IP)) {
+        __u32 daddr4;
+        (void) bpf_skb_load_bytes_net(skb, IP4_OFFSET(daddr), &daddr4, sizeof(daddr4), kver);
+        addr_first_octet = (ntohl(daddr4) >> 24) & 0xFF;
+        if (addr_first_octet >= 224 && addr_first_octet <= 239) return true;
+    } else if (skb->protocol == htons(ETH_P_IPV6)) {
+        __u32 daddr6[4];
+        (void) bpf_skb_load_bytes_net(skb, IP6_OFFSET(daddr), &daddr6, sizeof(daddr6), kver);
+        addr_first_octet = (ntohl(daddr6[0]) >> 24) & 0xFF;
+        if (addr_first_octet == 0xFF) return true;
     }
-
-    return PASS;
+    return false;
 }
 
 function int bpf_owner_match(const SkbIpPacketData* const packet,
@@ -805,10 +811,6 @@ function int bpf_owner_match(const SkbIpPacketData* const packet,
                              const struct egress_bool egress,
                              const struct kver_uint kver,
                              const struct sdk_level_uint lvl) {
-    if (is_system_uid(uid)) return PASS;
-
-    if (skip_owner_match(packet, egress)) return PASS;
-
     BpfConfig enabledRules = getConfig(UID_RULES_CONFIGURATION_KEY);
 
     // BACKGROUND match does not apply to loopback traffic
@@ -817,6 +819,20 @@ function int bpf_owner_match(const SkbIpPacketData* const packet,
     UidOwnerValue* uidEntry = bpf_uid_owner_map_lookup_elem(&uid);
     uint32_t uidRules = uidEntry ? uidEntry->rule : 0;
     uint32_t allowed_iif = uidEntry ? uidEntry->iif : 0;
+
+    if ((uidRules & LOCKDOWN_VPN_MATCH) && is_multicast(skb, kver)) {
+        return DROP;
+    }
+
+    if (is_system_uid(uid)) return PASS;
+
+    {
+        SkbIpPacketData packet_data = {};
+        bool parsed = parse_skb(&packet_data, skb, kver);
+        if (parsed && skip_owner_match(&packet_data, egress)) {
+            return PASS;
+        }
+    }
 
     if (isBlockedByUidRules(enabledRules, uidRules)) return DROP;
 
@@ -868,6 +884,8 @@ function int bpf_traffic_account(struct __sk_buff* skb,
     // packets to an unconnected udp socket.
     // But it can also happen for egress from a timewait socket.
     // Let's treat such cases as 'root' which is_system_uid()
+    // TODO: Verify that this can never occur for multicast traffic. Have done manual testing, but
+    //  need to read the kernel networking code to see if it is possible.
     if (sock_uid == 65534) sock_uid = 0;
 
     uint64_t cookie = bpf_get_socket_cookie(skb);  // 0 iff !skb->sk
@@ -1160,7 +1178,9 @@ DEFINE_XTBPF_PROG(skfilter, denylist_xtbpf)
     return XTBPF_NOMATCH;
 }
 
-function uint8_t get_app_permissions(uint32_t uid) {
+function uint8_t get_app_permissions() {
+    uint64_t gid_uid = bpf_get_current_uid_gid();
+    uint32_t uid = (gid_uid & 0xffffffff);
     /*
      * A given app is guaranteed to have the same app ID in all the profiles
      * in which it is installed, and install permission is granted to app
@@ -1194,12 +1214,7 @@ function int inet_socket_create(struct bpf_sock* sk, const struct kver_uint kver
                    ? BPF_DISALLOW
                    : BPF_ALLOW;
     } else {
-        uint32_t uid = (gid_uid & 0xffffffff);
-        if (get_app_permissions(uid) & BPF_PERMISSION_INTERNET) {
-            return bpf_owner_firewall_match(uid) == PASS ? BPF_ALLOW : BPF_DISALLOW;
-        } else {
-            return BPF_DISALLOW;
-        }
+        return (get_app_permissions() & BPF_PERMISSION_INTERNET) ? BPF_ALLOW : BPF_DISALLOW;
     }
 }
 
@@ -1484,7 +1499,52 @@ function int inet_setsockopt(struct bpf_sockopt *ctx,
     // Tell kernel to use/process original buffer provided by userspace.
     // This is important if it is larger than PAGE_SIZE (max size this bpf hook can handle).
     ctx->optlen = 0;
-    return BPF_ALLOW;
+
+    uint64_t gid_uid = bpf_get_current_uid_gid();
+    uint32_t uid = (gid_uid & 0xFFFFFFFF);
+
+    UidOwnerValue* uidEntry = bpf_uid_owner_map_lookup_elem(&uid);
+    uint32_t uidRule = uidEntry ? uidEntry->rule : 0;
+
+    if (!(uidRule & LOCKDOWN_VPN_MATCH)) {
+        return SETSOCKOPT_ALLOWED;
+    }
+
+    {
+        // Prevent kernel-generated multicast traffic (IGMP, MLD) from being triggered by a
+        // UID that is under a lockdown VPN. A known leak that still exists is when a UID joins a multicast
+        // group prior to being under a lockdown VPN and then becomes under a lockdown VPN. In this case the
+        // IGMP/MLD will be generated when the kernel destroys the thread. This is considered very low
+        // severity.
+        if (ctx->level == IPPROTO_IP
+                && (ctx->optname == IP_ADD_MEMBERSHIP
+                || ctx->optname == IP_ADD_SOURCE_MEMBERSHIP
+                || ctx->optname == IP_DROP_MEMBERSHIP
+                || ctx->optname == IP_DROP_SOURCE_MEMBERSHIP
+                || ctx->optname == IP_BLOCK_SOURCE
+                || ctx->optname == IP_UNBLOCK_SOURCE
+                || ctx->optname == IP_MSFILTER)) {
+            return SETSOCKOPT_EPERM;
+        }
+
+        if (ctx->level == IPPROTO_IPV6
+                && (ctx->optname == IPV6_ADD_MEMBERSHIP /** IPV6_JOIN_GROUP **/
+                || ctx->optname == IPV6_DROP_MEMBERSHIP /** IPV6_LEAVE_GROUP **/)) {
+            return SETSOCKOPT_EPERM;
+        }
+
+        if ((ctx->level == IPPROTO_IP || ctx->level == IPPROTO_IPV6)
+                && (ctx->optname == MCAST_JOIN_GROUP
+                || ctx->optname == MCAST_LEAVE_GROUP
+                || ctx->optname == MCAST_BLOCK_SOURCE
+                || ctx->optname == MCAST_UNBLOCK_SOURCE
+                || ctx->optname == MCAST_JOIN_SOURCE_GROUP
+                || ctx->optname == MCAST_LEAVE_SOURCE_GROUP)) {
+            return SETSOCKOPT_EPERM;
+        }
+    }
+
+    return SETSOCKOPT_ALLOWED;
 }
 
 DEFINE_NETD_BPF_PROG_RANGES(setsockopt, prog, 6_18, INF, V, MAXAPI)
